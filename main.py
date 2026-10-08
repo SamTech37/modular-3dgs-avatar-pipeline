@@ -10,6 +10,8 @@ import subprocess
 import sys
 import time
 import argparse
+import contextlib
+import sys
 from loguru import logger
 from omegaconf import OmegaConf
 
@@ -62,25 +64,41 @@ def main(cfg):
     # create loggers
     get_logger(cfg)
     
+    phases = None
+    if cfg.phase_timing_out:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'scripts'))
+        from pipeline_profiling import PhaseTimer
+        phases = PhaseTimer()
+    def phase(name):
+        return phases.phase(name, sync=cfg.phase_cuda_sync) if phases else contextlib.nullcontext()
+
     # get trainer
-    trainer = GaussianTrainer(cfg)
+    with phase('main/init_trainer'):
+        trainer = GaussianTrainer(cfg)
+    trainer.phases = phases
     
     if not cfg.eval:
         trainer.train()
         trainer.save_ckpt()
     
     # run evaluation
-    trainer.validate()
-    
-    mode = 'eval' if cfg.eval else 'train'
-    with open(os.path.join(cfg.logdir, f'results_{mode}.json'), 'w') as f:
-        json.dump(trainer.eval_metrics, f, indent=4)
+    if not cfg.skip_validate:
+        with phase('main/validate'):
+            trainer.validate()
+        mode = 'eval' if cfg.eval else 'train'
+        with open(os.path.join(cfg.logdir, f'results_{mode}.json'), 'w') as f:
+            json.dump(trainer.eval_metrics, f, indent=4)
         
     # run animation
     if cfg.mode in ['human', 'human_scene']:
-        trainer.animate()
-        trainer.render_canonical(pose_type='a_pose')
-        trainer.render_canonical(pose_type='da_pose')
+        with phase('main/animate'):
+            trainer.animate()
+        if not cfg.skip_canonical:
+            with phase('main/render_canonical'):
+                trainer.render_canonical(pose_type='a_pose')
+                trainer.render_canonical(pose_type='da_pose')
+    if phases:
+        phases.save(cfg.phase_timing_out)
 
 
 if __name__=='__main__':

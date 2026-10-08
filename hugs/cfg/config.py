@@ -22,6 +22,11 @@ cfg.eval = False
 cfg.bg_color = 'white'
 cfg.save_anim_ply = True  # save per-frame posed .ply files during animation (deformed/animated position)
 cfg.anim_subsample_k = 1  # export every k-th frame (1=all, 2=half, 4=quarter)
+cfg.anim_pipe_video = False  # animate(): pipe raw frames straight into ffmpeg instead of PNG files + glob re-read
+cfg.skip_validate = False   # skip validate() (full val-set render + LPIPS) in eval mode; unused by run_text2hugs.py
+cfg.skip_canonical = False  # skip the 2x100-frame a_pose/da_pose canonical renders after animate(); unused by run_text2hugs.py
+cfg.phase_timing_out = ''   # write phase timings JSON here (main.py sections + animate read/compute/write); '' = off
+cfg.phase_cuda_sync = False # torch.cuda.synchronize() at phase ends so GPU time is charged to the phase that launched it
 
 # human dataset configuration
 cfg.dataset = OmegaConf.create()

@@ -26,6 +26,7 @@ Usage:
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -45,9 +46,21 @@ except ImportError:
 
 
 # Default paths — override with --mdm_repo / --mdm_py if your layout differs
-DEFAULT_MDM_REPO = Path.home() / "motion-diffusion-model"
 DEFAULT_HUGS_REPO = Path(__file__).resolve().parent.parent   # this repo root
-DEFAULT_MDM_PY = Path.home() / "anaconda3/envs/mdm/bin/python"
+DEFAULT_MDM_REPO = DEFAULT_HUGS_REPO.parent / "motion-diffusion-model"  # sibling clone
+PIPELINE_DIR = DEFAULT_HUGS_REPO.parent.parent / "pipeline"  # project root: <root>/modules/hugs
+DEFAULT_MDM_PY = Path(sys.executable)  # one env (hugs) runs HUGS + MDM/DiP
+
+# Motion generators in the MDM repo (DiP is part of it). Paths relative to the MDM repo.
+MOTION_MODELS = {
+    "mdm": {"ckpt": "save/humanml_enc_512_50steps/model000750000.pt",
+            "extra": ["--guidance_param", "2.5"]},
+    "dip": {"ckpt": "save/DiP_no-target_10steps_context20_predict40/model000600343.pt",
+            "extra": ["--guidance_param", "7.5", "--autoregressive"],
+            # DiP's first prefix is a random HumanML3D clip (DiP.md "Generate"); generate one extra
+            # 40-frame chunk (2 s @ 20 fps) and drop it so the clip starts after that transition.
+            "trim_start_frames": 40},
+}
 DEFAULT_HUGS_PY = Path(sys.executable)                       # current Python (run from hugs env)
 
 class StageBenchmark:
@@ -146,6 +159,10 @@ def slugify(text: str, max_len: int = 30) -> str:
     return slug[:max_len].strip('_')
 
 
+RESOURCES: dict = {}  # str(log_file) -> ResourceSampler summary of that command
+CPROFILE_DIR: Optional[Path] = None  # set by --cprofile: wrap python stages in cProfile
+
+
 def run_command(
     cmd: List[str],
     description: str,
@@ -167,36 +184,29 @@ def run_command(
         print("[DRY RUN] Command not executed")
         return True
     
-    try:
-        if log_file:
-            log_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(log_file, 'w') as f:
-                result = subprocess.run(
-                    cmd,
-                    cwd=cwd,
-                    stdout=f,
-                    stderr=subprocess.STDOUT,
-                    check=True,
-                )
-        else:
-            result = subprocess.run(cmd, cwd=cwd, check=True)
-        
+    if CPROFILE_DIR is not None and Path(str(cmd[0])).name.startswith('python'):
+        prof = CPROFILE_DIR / (re.sub(r'\W+', '_', description)[:60] + '.prof')
+        cmd = [cmd[0], '-m', 'cProfile', '-o', str(prof)] + [str(c) for c in cmd[1:]]
+
+    from pipeline_profiling import ResourceSampler
+    sampler = ResourceSampler(gpu_index=int(os.environ.get('CUDA_VISIBLE_DEVICES', '0').split(',')[0]))
+    if log_file:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_file, 'w') if log_file else open(os.devnull, 'w') as f:
+        proc = subprocess.Popen(cmd, cwd=cwd, stdout=f if log_file else None,
+                                stderr=subprocess.STDOUT if log_file else None)
+        sampler.start(proc.pid)
+        returncode = proc.wait()
+        sampler.stop()
+    RESOURCES[str(log_file)] = sampler.summary()
+
+    if returncode == 0:
         print(f"✓ Command succeeded")
         return True
-    
-    except subprocess.CalledProcessError as e:
-        print(f"❌ Command failed with exit code {e.returncode}")
-        if log_file and log_file.exists():
-            print(f"See log file: {log_file}")
-        return False
-
-
-def find_file(root: Path, filename: str) -> Optional[Path]:
-    """Recursively find a file by name under root."""
-    matches = list(root.rglob(filename))
-    if matches:
-        return matches[0]  # Return first match
-    return None
+    print(f"❌ Command failed with exit code {returncode}")
+    if log_file and log_file.exists():
+        print(f"See log file: {log_file}")
+    return False
 
 
 def find_newest_mp4(search_root: Path, after_time: Optional[float] = None) -> Optional[Path]:
@@ -229,28 +239,25 @@ def build_mdm_cmd(
     mdm_repo: Path,
     mdm_py: Path,
     seed: int,
-    steps: int,
+    motion_model: str,
+    motion_length: float,
+    viz: bool = False,
 ) -> List[str]:
-    """
-    Build MDM sampling command.
-    
-    MDM automatically creates output in:
-    save/humanml_enc_512_50steps/samples_humanml_enc_512_50steps_000750000_seed{seed}_{prompt}/
-    
-    The output includes hugs_smpl_original.npz which is ready for HUGS rendering.
-    """
-    cmd = [
+    """Build sample.generate command; writes out_dir/results.npy (out_dir is wiped by generate.py)."""
+    m = MOTION_MODELS[motion_model]
+    return [
         str(mdm_py),
         "-m", "sample.generate",
-        "--model_path", str(mdm_repo / "save/humanml_enc_512_50steps/model000750000.pt"),
+        "--model_path", str(mdm_repo / m["ckpt"]),
         "--text_prompt", prompt,
         "--num_samples", "1",
         "--num_repetitions", "1",
-        "--guidance_param", "2.5",
+        "--motion_length", str(motion_length + m.get("trim_start_frames", 0) / 20),
         "--seed", str(seed),
+        "--output_dir", str(out_dir.resolve()),
+        *([] if viz else ["--skip_viz"]),
+        *m["extra"],
     ]
-    
-    return cmd
 
 
 
@@ -328,18 +335,30 @@ Examples:
         help=f"Path to HUGS Python executable (default: {DEFAULT_HUGS_PY})",
     )
     
-    # MDM parameters
+    # Motion generator parameters
+    parser.add_argument(
+        "--motion_model",
+        default="dip",
+        choices=list(MOTION_MODELS.keys()),
+        help="Motion generator: dip (DiP, autoregressive, 10 steps) or mdm (MDM, 50 steps). Default: dip",
+    )
+    parser.add_argument(
+        "--ik",
+        default="smplify",
+        choices=["smplify", "analytic"],
+        help="Joints -> SMPL params: smplify (iterative fit) or analytic (closed-form IK). Default: smplify",
+    )
+    parser.add_argument(
+        "--motion_length",
+        type=float,
+        default=6.0,
+        help="Motion length in seconds (default: 6.0)",
+    )
     parser.add_argument(
         "--seed",
         type=int,
         default=10,
         help="Random seed for MDM (default: 10)",
-    )
-    parser.add_argument(
-        "--steps",
-        type=int,
-        default=50,
-        help="Number of diffusion steps for MDM (default: 50)",
     )
     
     # Rotation and translation
@@ -474,6 +493,33 @@ Examples:
         help="HiggsAudio v2 tokenizer path or HuggingFace ID (default: bosonai/higgs-audio-v2-tokenizer)",
     )
 
+    # Profiling / HUGS work selection
+    parser.add_argument(
+        "--motion_viz",
+        action="store_true",
+        help="Also render the MDM/DiP stick-figure mp4 (skipped by default; debug only)",
+    )
+    parser.add_argument(
+        "--png_frames",
+        action="store_true",
+        help="HUGS writes per-frame PNGs then globs them into ffmpeg (capstone behavior) instead of piping frames",
+    )
+    parser.add_argument(
+        "--hugs_full",
+        action="store_true",
+        help="Also run HUGS validate() and canonical renders (capstone behavior; unused output)",
+    )
+    parser.add_argument(
+        "--phase_cuda_sync",
+        action="store_true",
+        help="CUDA-synchronize at HUGS phase boundaries so phase timings attribute GPU time correctly",
+    )
+    parser.add_argument(
+        "--cprofile",
+        action="store_true",
+        help="Run each python stage under cProfile; .prof files go to <run_dir>/profile/",
+    )
+
     # Execution control
     parser.add_argument(
         "--dry_run",
@@ -529,12 +575,14 @@ Examples:
         sys.exit(1)
 
     # ── Always normalize prompt to 'a person ...' format ─────────────────────
+    llm_t0 = time.perf_counter()
     if _SPEECH_AVAILABLE:
         args.prompt = normalize_prompt(args.prompt, model=args.ollama_model)
 
     # ── Optional LLM prompt refinement (extra cleanup for speech input) ───────
     if args.refine_prompt:
         args.prompt = refine_prompt(args.prompt, model=args.ollama_model)
+    llm_seconds = round(time.perf_counter() - llm_t0, 3)
 
     def _speak(text: str, out_wav: Optional[str] = None) -> None:
         """Speak text if --speech-output is enabled."""
@@ -571,6 +619,7 @@ Examples:
     
     # Create subdirectories
     mdm_out_dir = run_dir / "mdm_out"
+    mdm_samples_dir = mdm_out_dir / "samples"  # generate.py wipes this dir
     smpl_npz_dir = run_dir / "smpl_npz"
     rotated_npz_dir = run_dir / "rotated_npz"
     hugs_logs_dir = run_dir / "hugs_logs"
@@ -578,6 +627,10 @@ Examples:
     
     for d in [mdm_out_dir, smpl_npz_dir, rotated_npz_dir, hugs_logs_dir, final_dir]:
         d.mkdir(parents=True, exist_ok=True)
+    if args.cprofile:
+        global CPROFILE_DIR
+        CPROFILE_DIR = (run_dir / "profile").resolve()
+        CPROFILE_DIR.mkdir(exist_ok=True)
     
     print(f"\n{'='*80}")
     print("TEXT → MDM → HUGS Pipeline")
@@ -587,7 +640,7 @@ Examples:
     print(f"Scene:      {args.scene}")
     print(f"Run dir:    {run_dir}")
     print(f"Seed:       {args.seed}")
-    print(f"Steps:      {args.steps}")
+    print(f"Motion:     {args.motion_model}")
     print(f"Center:     {args.center}")
     print(f"TZ offset:  {args.tz}")
     print(f"Bg color:   {args.bg_color}")
@@ -597,6 +650,9 @@ Examples:
     start_time = datetime.now()
     executed_commands = []
     bench = StageBenchmark()
+    bench.stages.append({'stage': 0, 'name': 'LLM prompt normalization', 'duration_seconds': llm_seconds,
+                         'status': 'success' if _SPEECH_AVAILABLE else 'skipped', 'error': None,
+                         'output_path': None, 'log_file': None, 'end_iso': datetime.now().isoformat()})
     
     # ====================
     # Stage 1: Run MDM
@@ -605,11 +661,13 @@ Examples:
     print(f"\n[1/5] Running MDM motion generation...")
     mdm_cmd = build_mdm_cmd(
         prompt=args.prompt,
-        out_dir=mdm_out_dir,
+        out_dir=mdm_samples_dir,
         mdm_repo=args.mdm_repo,
         mdm_py=args.mdm_py,
         seed=args.seed,
-        steps=args.steps,
+        motion_model=args.motion_model,
+        motion_length=args.motion_length,
+        viz=args.motion_viz,
     )
     
     mdm_log = mdm_out_dir / "mdm.log"
@@ -645,31 +703,10 @@ Examples:
     extract_log = mdm_out_dir / "extract_smpl.log"
 
     if not args.dry_run:
-        # Locate the latest MDM samples directory
-        mdm_save_dir = args.mdm_repo / "save" / "humanml_enc_512_50steps"
-        latest_sample_dir = None
-
-        if mdm_save_dir.exists():
-            samples_dirs = sorted(
-                mdm_save_dir.glob("samples_*"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            if samples_dirs:
-                latest_sample_dir = samples_dirs[0]
-                print(f"Found latest MDM output dir: {latest_sample_dir.name}")
-
-        # Find results.npy
-        results_npy = None
-        if latest_sample_dir and (latest_sample_dir / "results.npy").exists():
-            results_npy = latest_sample_dir / "results.npy"
-        else:
-            results_npy = find_file(args.mdm_repo / "save", "results.npy")
-
-        if results_npy is None or not results_npy.exists():
+        results_npy = mdm_samples_dir / "results.npy"
+        if not results_npy.exists():
             bench.end(status='failed', error='results.npy not found', log_file=str(mdm_log))
-            print("❌ results.npy not found in MDM save directory")
-            print(f"Searched in: {mdm_save_dir}")
+            print(f"❌ results.npy not found: {results_npy}")
             print(f"MDM log: {mdm_log}")
             sys.exit(1)
 
@@ -677,12 +714,14 @@ Examples:
 
         # Run extract_smpl_params.py (MDM env, MDM cwd) to produce hugs_smpl_original.npz
         # Use absolute path for --output so it is not resolved relative to mdm_repo cwd
-        extract_script = args.mdm_repo / "sample" / "extract_smpl_params.py"
+        extract_script = PIPELINE_DIR / "extract_smpl_params.py"
         extract_cmd = [
             str(args.mdm_py),
             str(extract_script),
             "--motion_data", str(results_npy),
             "--output", str(target_npz.resolve()),
+            "--method", args.ik,
+            "--trim_start", str(MOTION_MODELS[args.motion_model].get("trim_start_frames", 0)),
         ]
 
         if not run_command(
@@ -790,6 +829,11 @@ Examples:
         f"custom_motion_path={rotated_npz}",
         f"save_anim_ply={'true' if args.save_ply else 'false'}",
         f"anim_subsample_k={args.subsample_k}",
+        f"anim_pipe_video={'false' if args.png_frames else 'true'}",
+        f"skip_validate={'false' if args.hugs_full else 'true'}",
+        f"skip_canonical={'false' if args.hugs_full else 'true'}",
+        f"phase_timing_out={(hugs_logs_dir / 'phase_timing.json').resolve()}",
+        f"phase_cuda_sync={'true' if args.phase_cuda_sync else 'false'}",
     ]
 
     hugs_log = hugs_logs_dir / "hugs.log"
@@ -883,7 +927,9 @@ Examples:
         "prompt": args.prompt,
         "scene": args.scene,
         "seed": args.seed,
-        "steps": args.steps,
+        "motion_model": args.motion_model,
+        "motion_length": args.motion_length,
+        "ik": args.ik,
         "paths": {
             "run_dir": str(run_dir),
             "mdm_out": str(mdm_out_dir),
@@ -917,6 +963,15 @@ Examples:
         },
     }
 
+    for st in bench.stages:
+        if st.get('log_file') in RESOURCES:
+            st['resources'] = RESOURCES[st['log_file']]
+    pt = hugs_logs_dir / 'phase_timing.json'
+    if pt.exists():
+        for st in bench.stages:
+            if st['stage'] == 4:
+                st['phases'] = json.loads(pt.read_text())
+    record_data["benchmark"]["stages"] = bench.stages
     bench_json, bench_csv = bench.save(run_dir)
 
     record_path = run_dir / "run_record.json"

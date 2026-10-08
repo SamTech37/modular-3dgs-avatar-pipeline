@@ -215,7 +215,9 @@ class NeumanDataset(torch.utils.data.Dataset):
                 custom_data = np.load(cfg.custom_motion_path)
                 poses = np.concatenate([custom_data['global_orient'], custom_data['body_pose']], axis=1)
                 transl = custom_data['transl']
-                betas = custom_data['betas']
+                # Avatar was trained with the scene's body shape; the motion file's betas
+                # (fitted to the generator's skeleton) would warp it. Pose/transl only.
+                betas = smpl_params['betas'][0]
                 nframes = poses.shape[0]
             else:
                 motion_path, start_idx, end_idx, skip = mocap_path(seq)

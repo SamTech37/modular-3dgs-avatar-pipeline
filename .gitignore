@@ -36,3 +36,8 @@ higgs-audio/
 *.pdf
 .claude/
 plots/
+
+# Detached job logs, pipeline runs, egg-info
+log/
+output_*/
+*.egg-info/

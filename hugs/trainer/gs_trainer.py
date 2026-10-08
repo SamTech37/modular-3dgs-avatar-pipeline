@@ -1,3 +1,13 @@
+import contextlib
+import subprocess
+
+
+def _ffmpeg_pipe(out_fname, width, height, fps=20):
+    """ffmpeg reading raw RGB24 frames from stdin -> H.264 mp4 (same encode settings as create_video)."""
+    cmd = ['/usr/bin/ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
+           '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{width}x{height}', '-r', str(fps), '-i', '-',
+           '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', out_fname]
+    return subprocess.Popen(cmd, stdin=subprocess.PIPE)
 #
 # For licensing see accompanying LICENSE file.
 # Copyright (C) 2024 Apple Inc. All Rights Reserved.
@@ -564,48 +574,69 @@ class GaussianTrainer():
         os.makedirs(f'{self.cfg.logdir}/anim/', exist_ok=True)
         
         k = getattr(self.cfg, 'anim_subsample_k', 1)
-        for idx, data in enumerate(tqdm(self.anim_dataset, desc="Animation")):
-            if idx % k != 0:
-                continue
-            human_gs_out, scene_gs_out = None, None
-            
-            if self.human_gs:
-                ext_tfs = (data['manual_trans'], data['manual_rotmat'], data['manual_scale'])
-                human_gs_out = self.human_gs.forward(
-                    global_orient=data['global_orient'],
-                    body_pose=data['body_pose'],
-                    betas=data['betas'],
-                    transl=data['transl'],
-                    smpl_scale=data['smpl_scale'][None],
-                    dataset_idx=-1,
-                    is_train=False,
-                    ext_tfs=ext_tfs,
-                )
-            
-            if self.scene_gs:
-                scene_gs_out = self.scene_gs.forward()
-                    
-            render_pkg = render_human_scene(
-                data=data, 
-                human_gs_out=human_gs_out, 
-                scene_gs_out=scene_gs_out, 
-                bg_color=self.bg_color,
-                render_mode=self.cfg.mode,
-            )
-            
-            image = render_pkg["render"]
-            
-            torchvision.utils.save_image(image, f'{self.cfg.logdir}/anim/{idx:05d}.png')
-
-            if human_gs_out is not None:
-                os.makedirs(f'{self.cfg.logdir}/anim_ply/', exist_ok=True)
-                save_posed_ply(human_gs_out, f'{self.cfg.logdir}/anim_ply/{idx:05d}_splat.ply')
-            
+        phases = getattr(self, 'phases', None)
+        sync = getattr(self.cfg, 'phase_cuda_sync', False)
+        phase = lambda n: phases.phase(n, sync=sync) if phases else contextlib.nullcontext()  # noqa: E731
         video_fname = f'{self.cfg.logdir}/anim_{self.cfg.dataset.name}_{self.cfg.dataset.seq}_{iter_s}.mp4'
-        create_video(f'{self.cfg.logdir}/anim/', video_fname, fps=20)
+        pipe = None
+        for idx in tqdm(range(0, len(self.anim_dataset), k), desc="Animation"):
+            with phase('animate/read'):
+                data = self.anim_dataset[idx]
+            with phase('animate/compute'):
+                image = self._animate_frame(data)
+            if getattr(self.cfg, 'anim_pipe_video', False):
+                with phase('animate/write_video'):
+                    frame = (image.clamp(0, 1) * 255).byte().permute(1, 2, 0).contiguous().cpu().numpy()
+                    if pipe is None:
+                        pipe = _ffmpeg_pipe(video_fname, frame.shape[1], frame.shape[0], fps=20)
+                    pipe.stdin.write(frame.tobytes())
+                continue
+            with phase('animate/write_png'):
+                torchvision.utils.save_image(image, f'{self.cfg.logdir}/anim/{idx:05d}.png')
+            if self.cfg.save_anim_ply and self._last_human_gs_out is not None:
+                with phase('animate/write_ply'):
+                    os.makedirs(f'{self.cfg.logdir}/anim_ply/', exist_ok=True)
+                    save_posed_ply(self._last_human_gs_out, f'{self.cfg.logdir}/anim_ply/{idx:05d}_splat.ply')
+
+        with phase('animate/video'):
+            if pipe is not None:
+                pipe.stdin.close()
+                if pipe.wait() != 0:
+                    logger.warning(f"ffmpeg pipe exited with {pipe.returncode} for {video_fname}")
+            else:
+                create_video(f'{self.cfg.logdir}/anim/', video_fname, fps=20)
         if not keep_images:
             shutil.rmtree(f'{self.cfg.logdir}/anim/')
             os.makedirs(f'{self.cfg.logdir}/anim/')
+
+    def _animate_frame(self, data):
+        human_gs_out, scene_gs_out = None, None
+        if self.human_gs:
+            ext_tfs = (data['manual_trans'], data['manual_rotmat'], data['manual_scale'])
+            human_gs_out = self.human_gs.forward(
+                global_orient=data['global_orient'],
+                body_pose=data['body_pose'],
+                betas=data['betas'],
+                transl=data['transl'],
+                smpl_scale=data['smpl_scale'][None],
+                dataset_idx=-1,
+                is_train=False,
+                ext_tfs=ext_tfs,
+            )
+        
+        if self.scene_gs:
+            scene_gs_out = self.scene_gs.forward()
+                
+        render_pkg = render_human_scene(
+            data=data, 
+            human_gs_out=human_gs_out, 
+            scene_gs_out=scene_gs_out, 
+            bg_color=self.bg_color,
+            render_mode=self.cfg.mode,
+        )
+        
+        self._last_human_gs_out = human_gs_out
+        return render_pkg["render"]
     
     @torch.no_grad()
     def render_canonical(self, iter=None, nframes=100, is_train_progress=False, pose_type=None):
