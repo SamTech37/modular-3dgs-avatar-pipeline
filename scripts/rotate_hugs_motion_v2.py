@@ -76,6 +76,20 @@ def euler_xyz_to_rotmat(rx, ry, rz):
     return Rz @ Ry @ Rx
 
 
+def rotate_root(global_orient, transl, rx=0.0, ry=0.0, rz=0.0, center=False, offset=(0.0, 0.0, 0.0), ground=None):
+    """Rotate root orientation + translation by Euler XYZ degrees; body pose untouched.
+    (T,3) axis-angle, (T,3) -> (T,3), (T,3). ground: shift so min Z of the trajectory equals it."""
+    R_fix = euler_xyz_to_rotmat(np.deg2rad(rx), np.deg2rad(ry), np.deg2rad(rz))
+    global_orient_new = rotmat_to_axis_angle(R_fix @ axis_angle_to_rotmat(global_orient))
+    transl_new = (R_fix @ transl.T).T
+    if center:
+        transl_new = transl_new - transl_new.mean(axis=0, keepdims=True)
+    transl_new = transl_new + np.array(offset, dtype=np.float32)
+    if ground is not None:
+        transl_new[:, 2] = transl_new[:, 2] - transl_new[:, 2].min() + ground
+    return global_orient_new, transl_new
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Rotate HUGS motion root-only (keeps body pose relative to root unchanged)"
@@ -99,27 +113,11 @@ def main():
     transl = data["transl"].astype(np.float32)
     betas = data["betas"].astype(np.float32)
 
-    # Build rotation matrix for root
-    R_fix = euler_xyz_to_rotmat(
-        np.deg2rad(args.rx), np.deg2rad(args.ry), np.deg2rad(args.rz)
-    )
-
-    # Rotate ONLY the global_orient (root orientation)
-    global_orient_mat = axis_angle_to_rotmat(global_orient)  # Shape: (T, 3, 3)
-    global_orient_mat_new = R_fix @ global_orient_mat  # Apply rotation on left
-    global_orient_new = rotmat_to_axis_angle(global_orient_mat_new)
-
-    # Keep body_pose unchanged (it's already relative to the root)
-    body_pose_new = body_pose.copy()
-
-    # Rotate translation
-    transl_new = (R_fix @ transl.T).T
-    if args.center:
-        transl_new = transl_new - transl_new.mean(axis=0, keepdims=True)
-    transl_new = transl_new + np.array([args.tx, args.ty, args.tz], dtype=np.float32)
+    global_orient_new, transl_new = rotate_root(
+        global_orient, transl, args.rx, args.ry, args.rz,
+        center=args.center, offset=(args.tx, args.ty, args.tz), ground=args.ground)
+    body_pose_new = body_pose.copy()  # body_pose is relative to the root: unchanged
     if args.ground is not None:
-        # Shift so the minimum Z of the trajectory sits at --ground value
-        transl_new[:, 2] = transl_new[:, 2] - transl_new[:, 2].min() + args.ground
         print(f"Ground snap: Z shifted to min={args.ground:.4f}")
 
     out = {
