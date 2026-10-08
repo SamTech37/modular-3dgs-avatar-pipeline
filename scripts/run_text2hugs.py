@@ -344,9 +344,9 @@ Examples:
     )
     parser.add_argument(
         "--ik",
-        default="smplify",
+        default="analytic",
         choices=["smplify", "analytic"],
-        help="Joints -> SMPL params: smplify (iterative fit) or analytic (closed-form IK). Default: smplify",
+        help="Joints -> SMPL params: smplify (iterative fit) or analytic (closed-form IK). Default: analytic",
     )
     parser.add_argument(
         "--motion_length",
