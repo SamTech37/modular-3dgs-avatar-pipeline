@@ -132,16 +132,18 @@ def subdivide_smpl_model(smpl=None, smoothing=False, n_iter=1):
     if smpl is None:
         from hugs.cfg.constants import SMPL_PATH
         smpl = SMPL(SMPL_PATH)
-        # Deterministic given the SMPL model files; subdividing takes seconds at every startup, the cache loads in ms.
-        # Delete the npz if the SMPL files in SMPL_PATH change.
-        cache = os.path.join(SMPL_PATH, f"subdivided_n{n_iter}_smooth{int(smoothing)}.npz")
-        if os.path.exists(cache):
+        # Deterministic given the SMPL model file (keyed by its size + mtime); subdividing takes seconds at every startup.
+        st = os.stat(os.path.join(SMPL_PATH, "SMPL_NEUTRAL.pkl"))
+        cache = os.path.join(SMPL_PATH, f"subdivided_n{n_iter}_smooth{int(smoothing)}_{st.st_size}_{int(st.st_mtime)}.npz")
+        try:
             d = np.load(cache)
             for k in CACHED:
                 setattr(smpl, k, torch.from_numpy(d[k]))
             smpl.posedirs = torch.zeros(207, d["v_template"].shape[0] * 3)  # as _subdivide_smpl_model builds it
             smpl.faces, smpl.v_id = d["faces_tensor"], d["v_id"]
             return smpl
+        except Exception:  # missing or unreadable cache: recompute and rewrite it
+            smpl = SMPL(SMPL_PATH)
 
     smpl.v_id = np.arange(6890)[..., None]
     for _ in range(n_iter):
