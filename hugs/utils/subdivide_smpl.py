@@ -146,6 +146,8 @@ def subdivide_smpl_model(smpl=None, smoothing=False, n_iter=1):
     smpl.v_id = np.arange(6890)[..., None]
     for _ in range(n_iter):
         smpl = _subdivide_smpl_model(smpl, smoothing)
-    if cache is not None:
-        np.savez(cache, v_id=smpl.v_id, **{k: getattr(smpl, k).cpu().numpy() for k in CACHED})
+    if cache is not None:  # temp + rename: a concurrent reader never sees a half-written cache
+        tmp = f"{cache[:-4]}.{os.getpid()}.tmp.npz"
+        np.savez(tmp, v_id=smpl.v_id, **{k: getattr(smpl, k).cpu().numpy() for k in CACHED})
+        os.replace(tmp, cache)
     return smpl
