@@ -589,6 +589,10 @@ class GaussianTrainer():
                 data = self.anim_dataset[idx]
             with phase('animate/compute'):
                 image = self._animate_frame(data)
+            if self.cfg.save_anim_ply and self._last_human_gs_out is not None:  # before the video branch: --save_ply works with piping too
+                with phase('animate/write_ply'):
+                    os.makedirs(f'{self.cfg.logdir}/anim_ply/', exist_ok=True)
+                    save_posed_ply(self._last_human_gs_out, f'{self.cfg.logdir}/anim_ply/{idx:05d}_splat.ply')
             if getattr(self.cfg, 'anim_pipe_video', False):
                 with phase('animate/write_video'):
                     frame = (image.clamp(0, 1) * 255).byte().permute(1, 2, 0).contiguous().cpu().numpy()
@@ -598,10 +602,6 @@ class GaussianTrainer():
                 continue
             with phase('animate/write_png'):
                 torchvision.utils.save_image(image, f'{self.cfg.logdir}/anim/{idx:05d}.png')
-            if self.cfg.save_anim_ply and self._last_human_gs_out is not None:
-                with phase('animate/write_ply'):
-                    os.makedirs(f'{self.cfg.logdir}/anim_ply/', exist_ok=True)
-                    save_posed_ply(self._last_human_gs_out, f'{self.cfg.logdir}/anim_ply/{idx:05d}_splat.ply')
 
         with phase('animate/video'):
             if pipe is not None:

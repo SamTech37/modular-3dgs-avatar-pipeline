@@ -189,7 +189,8 @@ def run_command(
         cmd = [cmd[0], '-m', 'cProfile', '-o', str(prof)] + [str(c) for c in cmd[1:]]
 
     from pipeline_profiling import ResourceSampler
-    sampler = ResourceSampler(gpu_index=int(os.environ.get('CUDA_VISIBLE_DEVICES', '0').split(',')[0]))
+    # nvidia-smi -i takes an index or a UUID; empty CUDA_VISIBLE_DEVICES -> GPU 0
+    sampler = ResourceSampler(gpu_index=os.environ.get('CUDA_VISIBLE_DEVICES', '0').split(',')[0] or '0')
     if log_file:
         log_file.parent.mkdir(parents=True, exist_ok=True)
     with open(log_file, 'w') if log_file else open(os.devnull, 'w') as f:
@@ -528,6 +529,11 @@ Examples:
     )
     
     args = parser.parse_args()
+    # sample/generate.py caps HumanML3D clips at 196 frames (9.8 s @ 20 fps), trim frames included: longer would be cut silently
+    n_gen = round(args.motion_length * 20) + MOTION_MODELS[args.motion_model].get("trim_start_frames", 0)
+    if n_gen > 196:
+        parser.error(f"--motion_length {args.motion_length} needs {n_gen} generated frames; sample.generate caps at 196 "
+                     f"(max {(196 - MOTION_MODELS[args.motion_model].get('trim_start_frames', 0)) / 20} s for {args.motion_model})")
 
     # ── Speech input: record + transcribe → use as prompt ─────────────────────
     if args.audio_file:
