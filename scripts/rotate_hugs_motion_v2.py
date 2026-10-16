@@ -14,74 +14,17 @@ Usage:
 import argparse
 from pathlib import Path
 import numpy as np
-
-
-def axis_angle_to_rotmat(aa, eps=1e-8):
-    angle = np.linalg.norm(aa, axis=-1, keepdims=True)
-    axis = aa / np.clip(angle, eps, None)
-    ax = axis[..., 0]
-    ay = axis[..., 1]
-    az = axis[..., 2]
-
-    zero = np.zeros_like(ax)
-    K = np.stack(
-        [
-            zero, -az, ay,
-            az, zero, -ax,
-            -ay, ax, zero,
-        ],
-        axis=-1,
-    ).reshape(*ax.shape, 3, 3)
-
-    I = np.eye(3, dtype=np.float32)
-    I = np.broadcast_to(I, K.shape)
-
-    sin = np.sin(angle)[..., 0][..., None, None]
-    cos = np.cos(angle)[..., 0][..., None, None]
-    R = I + sin * K + (1.0 - cos) * (K @ K)
-
-    small = (angle[..., 0] < eps)
-    if np.any(small):
-        R[small] = I[small]
-    return R
-
-
-def rotmat_to_axis_angle(rotmat, eps=1e-8):
-    trace = np.trace(rotmat, axis1=-2, axis2=-1)
-    cos_angle = (trace - 1.0) / 2.0
-    cos_angle = np.clip(cos_angle, -1.0, 1.0)
-    angle = np.arccos(cos_angle)
-
-    rx = rotmat[..., 2, 1] - rotmat[..., 1, 2]
-    ry = rotmat[..., 0, 2] - rotmat[..., 2, 0]
-    rz = rotmat[..., 1, 0] - rotmat[..., 0, 1]
-    axis = np.stack([rx, ry, rz], axis=-1)
-
-    sin_angle = np.sin(angle)
-    small = np.abs(sin_angle) < eps
-    axis = axis / np.expand_dims(2.0 * np.where(small, 1.0, sin_angle), axis=-1)
-    axis = np.where(np.expand_dims(small, axis=-1), 0.0, axis)
-
-    return axis * np.expand_dims(angle, axis=-1)
-
-
-def euler_xyz_to_rotmat(rx, ry, rz):
-    cx, sx = np.cos(rx), np.sin(rx)
-    cy, sy = np.cos(ry), np.sin(ry)
-    cz, sz = np.cos(rz), np.sin(rz)
-
-    Rx = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]], dtype=np.float32)
-    Ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]], dtype=np.float32)
-    Rz = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]], dtype=np.float32)
-    return Rz @ Ry @ Rx
+from scipy.spatial.transform import Rotation
 
 
 def rotate_root(global_orient, transl, rx=0.0, ry=0.0, rz=0.0, center=False, offset=(0.0, 0.0, 0.0), ground=None):
     """Rotate root orientation + translation by Euler XYZ degrees; body pose untouched.
     (T,3) axis-angle, (T,3) -> (T,3), (T,3). ground: shift so min Z of the trajectory equals it."""
-    R_fix = euler_xyz_to_rotmat(np.deg2rad(rx), np.deg2rad(ry), np.deg2rad(rz))
-    global_orient_new = rotmat_to_axis_angle(R_fix @ axis_angle_to_rotmat(global_orient))
-    transl_new = (R_fix @ transl.T).T
+    # scipy in float64: the usual fix-up (rx=90, rz=180) is itself a 180 deg rotation, so the composed root sits near
+    # the axis-angle singularity at pi, where a hand-rolled float32 rotmat->axis-angle returned garbage on some frames.
+    R_fix = Rotation.from_euler("xyz", [rx, ry, rz], degrees=True)  # extrinsic XYZ = Rz @ Ry @ Rx
+    global_orient_new = (R_fix * Rotation.from_rotvec(np.asarray(global_orient, np.float64))).as_rotvec().astype(np.float32)
+    transl_new = R_fix.apply(np.asarray(transl, np.float64)).astype(np.float32)
     if center:
         transl_new = transl_new - transl_new.mean(axis=0, keepdims=True)
     transl_new = transl_new + np.array(offset, dtype=np.float32)
