@@ -1,5 +1,6 @@
 import contextlib
 import subprocess
+from functools import cached_property
 
 
 def _ffmpeg_pipe(out_fname, width, height, fps=20):
@@ -84,6 +85,11 @@ def get_anim_dataset(cfg):
 
 
 class GaussianTrainer():
+    @cached_property
+    def lpips(self):
+        """Validation metric network, built on first validate() instead of at startup (render-only runs never use it)."""
+        return LPIPS(net="alex", pretrained=True).to('cuda')
+
     def __init__(self, cfg) -> None:
         self.cfg = cfg
         
@@ -94,7 +100,6 @@ class GaussianTrainer():
         self.anim_dataset = get_anim_dataset(cfg)
         
         self.eval_metrics = {}
-        self.lpips = LPIPS(net="alex", pretrained=True).to('cuda')
         # get models
         self.human_gs, self.scene_gs = None, None
         

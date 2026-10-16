@@ -4,6 +4,7 @@
 #
 
 import torch
+from functools import cached_property
 from lpips import LPIPS
 import torch.nn as nn
 import torch.nn.functional as F
@@ -14,6 +15,14 @@ from .utils import l1_loss, ssim
 
 
 class HumanSceneLoss(nn.Module):
+    @cached_property
+    def lpips(self):
+        """Frozen VGG LPIPS, built on first training loss call instead of at startup (eval/render runs never use it).
+        Not a registered submodule (it never was trained or moved: built on cuda, requires_grad off)."""
+        net = LPIPS(net="vgg", pretrained=True).to('cuda')
+        for param in net.parameters(): param.requires_grad=False
+        return net
+
     def __init__(
         self,
         l_ssim_w=0.2,
@@ -36,9 +45,6 @@ class HumanSceneLoss(nn.Module):
         self.use_patches = use_patches
         
         self.bg_color = bg_color
-        self.lpips = LPIPS(net="vgg", pretrained=True).to('cuda')
-    
-        for param in self.lpips.parameters(): param.requires_grad=False
         
         if self.use_patches:
             self.patch_sampler = PatchSampler(num_patch=num_patches, patch_size=patch_size, ratio_mask=0.9, dilate=0)

@@ -3,6 +3,7 @@
 # Copyright (C) 2024 Apple Inc. All Rights Reserved.
 #
 
+import os
 import torch 
 import trimesh 
 import numpy as np 
@@ -123,12 +124,28 @@ def _subdivide_smpl_model(smpl=None, smoothing=False):
     return new_smpl    
 
 
-def subdivide_smpl_model(smpl=None, smoothing=False, n_iter=1):     
-    if smpl is None:         
-        from hugs.cfg.constants import SMPL_PATH         
-        smpl = SMPL(SMPL_PATH)          
-    
-    smpl.v_id = np.arange(6890)[..., None]     
-    for _ in range(n_iter):         
-        smpl = _subdivide_smpl_model(smpl, smoothing)     
+CACHED = ("lbs_weights", "shapedirs", "v_template", "J_regressor", "faces_tensor")  # posedirs: all zeros, rebuilt
+
+
+def subdivide_smpl_model(smpl=None, smoothing=False, n_iter=1):
+    cache = None
+    if smpl is None:
+        from hugs.cfg.constants import SMPL_PATH
+        smpl = SMPL(SMPL_PATH)
+        # Deterministic given the SMPL model files; subdividing takes seconds at every startup, the cache loads in ms.
+        # Delete the npz if the SMPL files in SMPL_PATH change.
+        cache = os.path.join(SMPL_PATH, f"subdivided_n{n_iter}_smooth{int(smoothing)}.npz")
+        if os.path.exists(cache):
+            d = np.load(cache)
+            for k in CACHED:
+                setattr(smpl, k, torch.from_numpy(d[k]))
+            smpl.posedirs = torch.zeros(207, d["v_template"].shape[0] * 3)  # as _subdivide_smpl_model builds it
+            smpl.faces, smpl.v_id = d["faces_tensor"], d["v_id"]
+            return smpl
+
+    smpl.v_id = np.arange(6890)[..., None]
+    for _ in range(n_iter):
+        smpl = _subdivide_smpl_model(smpl, smoothing)
+    if cache is not None:
+        np.savez(cache, v_id=smpl.v_id, **{k: getattr(smpl, k).cpu().numpy() for k in CACHED})
     return smpl
