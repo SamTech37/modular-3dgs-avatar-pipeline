@@ -40,7 +40,6 @@ from hugs.models.hugs_wo_trimlp import HUGS_WO_TRIMLP
 from hugs.models import SceneGS
 from hugs.utils.init_opt import optimize_init
 from hugs.renderer.gs_renderer import render_human_scene
-from hugs.utils.vis import save_ply, save_posed_ply
 from hugs.utils.image import psnr, save_image
 from hugs.utils.general import RandomIndexIterator, load_human_ckpt, save_images, create_video
 
@@ -82,6 +81,12 @@ def get_anim_dataset(cfg):
         dataset = None
         
     return dataset
+
+
+def save_posed_ply(*args, **kw):
+    """hugs.utils.vis imports open3d at module level (seconds at every startup): load it only when a PLY is written."""
+    from hugs.utils.vis import save_posed_ply as f
+    return f(*args, **kw)
 
 
 class GaussianTrainer():
